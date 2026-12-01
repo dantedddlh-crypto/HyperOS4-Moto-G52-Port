@@ -401,7 +401,7 @@ jobs:
               fi
             fi
             USED_KB=$(sudo du -sk "$tree" | awk '{print $1}')
-            SIZE_KB=$((USED_KB + USED_KB / 10 + 32768))
+            SIZE_KB=$((USED_KB + USED_KB / 50 + 16384))
             SIZE_B=$(( ((SIZE_KB * 1024 + 4095) / 4096) * 4096 ))
             rm -f "/mnt/work/images/${part}.img"
             fallocate -l "$SIZE_B" "/mnt/work/images/${part}.img"
@@ -452,7 +452,7 @@ jobs:
               libqti*|libmmcamera*|libadreno*|libdiag*)
                 continue
                 ;;
-              libmiui*.so|libxiaomi*.so|libmivideo*.so|*fingerprintextension*)
+              vendor.xiaomi.*|vendor.goodix.*|*fingerprint*|libmiui*|libxiaomi*|libmivideo*|*Overlay*.apk|*.rc|*.xml)
                 ;;
               *)
                 continue
@@ -467,10 +467,15 @@ jobs:
             cp -rn -- "$artifact" "$destination"
             HALS_FOUND=$((HALS_FOUND + 1))
           done < <(find /mnt/work/ezer_hals -type f \( \
-            -name 'libmiui*.so' -o \
-            -name 'libxiaomi*.so' -o \
-            -name 'libmivideo*.so' -o \
-            -name '*fingerprintextension*' \
+            -name 'vendor.xiaomi.*' -o \
+            -name 'vendor.goodix.*' -o \
+            -name '*fingerprint*' -o \
+            -name 'libmiui*' -o \
+            -name 'libxiaomi*' -o \
+            -name 'libmivideo*' -o \
+            -name '*Overlay*.apk' -o \
+            -name '*.rc' -o \
+            -name '*.xml' \
           \) -print0)
           if [ "$HALS_FOUND" -eq 0 ]; then
             echo "::warning::El ZIP vendor-zip-witch-hals.zip no contiene archivos que coincidan con la lista blanca"
