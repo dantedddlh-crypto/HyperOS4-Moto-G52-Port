@@ -133,10 +133,11 @@ jobs:
             tree="/mnt/work/erofs_${part}"
             rm -rf "$tree"
             mkdir -p "$tree"
-            if ! fsck.erofs --extract="$tree" "/mnt/work/images/${part}.img" 2>/dev/null || [ -z "$(ls -A "$tree")" ]; then
+            if ! sudo fsck.erofs --extract="$tree" "/mnt/work/images/${part}.img" 2>/dev/null || [ -z "$(ls -A "$tree")" ]; then
               echo "::error::No se pudo extraer ${part}.img como EROFS"
               exit 1
             fi
+            sudo chown -R "$USER:$USER" "$tree"
             echo "Partición $part extraída en $tree"
           done
 
@@ -171,22 +172,31 @@ jobs:
             "$SYSTEM_ROOT/data-app/"*
 
           if [ -d /mnt/work/erofs_mi_ext ]; then
-            MI_EXT_BUILD_PROP="/mnt/work/erofs_mi_ext/etc/build.prop"
+            MI_EXT_BUILD_PROP_ETC="/mnt/work/erofs_mi_ext/etc/build.prop"
+            MI_EXT_BUILD_PROP_ROOT="/mnt/work/erofs_mi_ext/build.prop"
             PROD_BUILD_PROP="/mnt/work/erofs_product/etc/build.prop"
             PROD_BUILD_PROP_BASE="/mnt/work/mi_ext_product_build.prop"
-            if [ -f "$MI_EXT_BUILD_PROP" ] && [ -f "$PROD_BUILD_PROP" ]; then
+            rm -f "$PROD_BUILD_PROP_BASE"
+            HAS_PRODUCT_BUILD_PROP=0
+            if [ -f "$PROD_BUILD_PROP" ]; then
               cp -f "$PROD_BUILD_PROP" "$PROD_BUILD_PROP_BASE"
+              HAS_PRODUCT_BUILD_PROP=1
             fi
             cp -rf /mnt/work/erofs_mi_ext/. /mnt/work/erofs_product/
-            if [ -f "$MI_EXT_BUILD_PROP" ]; then
-              if [ -f "$PROD_BUILD_PROP_BASE" ]; then
-                cp -f "$PROD_BUILD_PROP_BASE" "$PROD_BUILD_PROP"
-                rm -f "$PROD_BUILD_PROP_BASE"
-                printf '\n' >> "$PROD_BUILD_PROP"
-                cat "$MI_EXT_BUILD_PROP" >> "$PROD_BUILD_PROP"
-              else
-                cp -f "$MI_EXT_BUILD_PROP" "$PROD_BUILD_PROP"
-              fi
+            if [ "$HAS_PRODUCT_BUILD_PROP" -eq 1 ]; then
+              cp -f "$PROD_BUILD_PROP_BASE" "$PROD_BUILD_PROP"
+              rm -f "$PROD_BUILD_PROP_BASE"
+            elif [ ! -f "$PROD_BUILD_PROP" ] && { [ -f "$MI_EXT_BUILD_PROP_ETC" ] || [ -f "$MI_EXT_BUILD_PROP_ROOT" ]; }; then
+              mkdir -p "$(dirname "$PROD_BUILD_PROP")"
+              : > "$PROD_BUILD_PROP"
+            fi
+            if [ -f "$MI_EXT_BUILD_PROP_ETC" ] && [ "$HAS_PRODUCT_BUILD_PROP" -eq 1 ]; then
+              printf '\n' >> "$PROD_BUILD_PROP"
+              cat "$MI_EXT_BUILD_PROP_ETC" >> "$PROD_BUILD_PROP"
+            fi
+            if [ -f "$MI_EXT_BUILD_PROP_ROOT" ]; then
+              printf '\n' >> "$PROD_BUILD_PROP"
+              cat "$MI_EXT_BUILD_PROP_ROOT" >> "$PROD_BUILD_PROP"
             fi
             python3 - <<'PY'
           import os
@@ -214,12 +224,65 @@ jobs:
                   continue
               link.unlink()
               link.symlink_to(resolved)
+
+          def is_path_under(path, prefix):
+              return path == prefix or path.startswith(prefix + "/")
+
+          def normalize_virtual_path(path):
+              normalized = posixpath.normpath(path)
+              return "/" + normalized.lstrip("/") if normalized.startswith("//") else normalized
+
+          def resolve_product_target(target, origin):
+              resolved = normalize_virtual_path(
+                  target if target.startswith("/") else posixpath.join(posixpath.dirname(origin), target)
+              )
+              visited = set()
+              external_roots = ("/system", "/vendor", "/apex")
+              while True:
+                  if resolved == "/mi_ext" or resolved.startswith("/mi_ext/"):
+                      raise SystemExit(f"::error::Symlink {origin} todavía resuelve a {resolved}")
+                  if any(is_path_under(resolved, root) for root in external_roots):
+                      return
+                  if not is_path_under(resolved, "/product"):
+                      return
+                  if resolved in visited:
+                      return
+                  visited.add(resolved)
+
+                  relative = resolved[len("/product"):].lstrip("/")
+                  components = relative.split("/") if relative else []
+                  current = "/product"
+                  restarted = False
+                  for index, component in enumerate(components):
+                      current = posixpath.join(current, component)
+                      local_path = product_root / current[len("/product"):].lstrip("/")
+                      if local_path.is_symlink():
+                          nested_target = os.readlink(local_path)
+                          nested_origin = current
+                          nested_resolved = normalize_virtual_path(
+                              nested_target if nested_target.startswith("/") else
+                              posixpath.join(posixpath.dirname(nested_origin), nested_target)
+                          )
+                          remainder = components[index + 1:]
+                          if remainder:
+                              nested_resolved = normalize_virtual_path(
+                                  posixpath.join(nested_resolved, *remainder)
+                              )
+                          resolved = nested_resolved
+                          restarted = True
+                          break
+                      if not local_path.exists():
+                          raise SystemExit(
+                              f"::error::Symlink {origin} apunta a una ruta inexistente: {current}"
+                          )
+                  if not restarted:
+                      return
+
+          for link in product_root.rglob("*"):
+              if link.is_symlink():
+                  virtual_link = posixpath.join("/product", link.relative_to(product_root).as_posix())
+                  resolve_product_target(os.readlink(link), virtual_link)
           PY
-            broken_link=$(find /mnt/work/erofs_product -xtype l -print -quit)
-            if [ -n "$broken_link" ]; then
-              echo "::error::Enlace simbólico roto tras fusionar mi_ext: $broken_link"
-              exit 1
-            fi
           fi
 
           PROD_PROP="/mnt/work/erofs_product/etc/build.prop"
@@ -280,9 +343,6 @@ jobs:
           PY
 
           CONTEXT_ROOTS=(/mnt/work/erofs_system /mnt/work/erofs_system_ext /mnt/work/erofs_product)
-          if [ -d /mnt/work/erofs_mi_ext ]; then
-            CONTEXT_ROOTS+=(/mnt/work/erofs_mi_ext)
-          fi
           : > /mnt/work/merged_file_contexts
           for context_name in plat_file_contexts system_ext_file_contexts product_file_contexts; do
             mapfile -d '' context_files < <(find "${CONTEXT_ROOTS[@]}" -type f -name "$context_name" -print0 | sort -z)
@@ -300,6 +360,7 @@ jobs:
             exit 1
           }
 
+          sudo chown -R 0:0 /mnt/work/erofs_*
           for part in system system_ext product; do
             tree="/mnt/work/erofs_${part}"
             MOUNT_POINT="/$part"
@@ -314,14 +375,14 @@ jobs:
             SIZE_B=$(( ((SIZE_KB * 1024 + 4095) / 4096) * 4096 ))
             rm -f "/mnt/work/images/${part}.img"
             fallocate -l "$SIZE_B" "/mnt/work/images/${part}.img"
-            mke2fs -t ext4 -b 4096 -L "$part" -O ^has_journal "/mnt/work/images/${part}.img"
+            mke2fs -t ext4 -b 4096 -L "$part" -O ^has_journal -m 0 "/mnt/work/images/${part}.img"
             sudo e2fsdroid -e -a "$MOUNT_POINT" -S /mnt/work/merged_file_contexts -f "$tree" "/mnt/work/images/${part}.img"
           done
 
       - name: Extraer vendor_evox, inyectar módulos .ko y reempaquetar vendor
         run: |
           rm -rf /mnt/work/vendor_dir && mkdir -p /mnt/work/vendor_dir
-          if fsck.erofs --extract=/mnt/work/vendor_dir /mnt/work/images/vendor_orig.img 2>/dev/null && [ -d /mnt/work/vendor_dir/etc ]; then
+          if sudo fsck.erofs --extract=/mnt/work/vendor_dir /mnt/work/images/vendor_orig.img 2>/dev/null && [ -d /mnt/work/vendor_dir/etc ]; then
             echo "vendor_orig.img extraído correctamente como EROFS"
           else
             rm -rf /mnt/work/vendor_dir && mkdir -p /mnt/work/vendor_dir /mnt/work/mounts/vendor_ro
@@ -330,6 +391,7 @@ jobs:
             sudo umount /mnt/work/mounts/vendor_ro
             echo "vendor_orig.img extraído correctamente como ext4"
           fi
+          sudo chown -R "$USER:$USER" /mnt/work/vendor_dir
 
           mkdir -p /mnt/work/ko_new
           tar -xzf /mnt/work/downloads/kernel/rhode-kernel-modules.tar.gz -C /mnt/work/ko_new
@@ -351,6 +413,7 @@ jobs:
           rm -rf /mnt/work/ezer_hals
           mkdir -p /mnt/work/ezer_hals
           unzip -q "$HALS_ZIP" -d /mnt/work/ezer_hals
+          find /mnt/work/ezer_hals -type f | sort
 
           HALS_FOUND=0
           while IFS= read -r -d '' artifact; do
@@ -367,6 +430,8 @@ jobs:
             esac
 
             relative_path=${artifact#/mnt/work/ezer_hals/}
+            relative_path=${relative_path#system/vendor/}
+            relative_path=${relative_path#vendor/}
             destination="/mnt/work/vendor_dir/$relative_path"
             mkdir -p "$(dirname "$destination")"
             cp -rn -- "$artifact" "$destination"
@@ -390,7 +455,9 @@ jobs:
           done
 
           # Reempaquetar vendor.img en EROFS nativo y conservar su política original
+          sudo chown -R 0:0 /mnt/work/vendor_dir
           sudo mkfs.erofs -zlz4hc,9 \
+            --all-root \
             --file-contexts=/mnt/work/vendor_dir/etc/selinux/vendor_file_contexts \
             /mnt/work/images/vendor.img \
             /mnt/work/vendor_dir
