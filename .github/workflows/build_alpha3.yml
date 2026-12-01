@@ -79,20 +79,27 @@ jobs:
           cp -f "$BOOT_IMAGE" /mnt/work/out/boot_hyperos_bpf.img
           mkdir -p /mnt/work/boot_verify
           cd /mnt/work/boot_verify
-          /mnt/work/magiskboot unpack -h /mnt/work/out/boot_hyperos_bpf.img
+          /mnt/work/magiskboot unpack -h /mnt/work/out/boot_hyperos_bpf.img 2>&1 | tee /mnt/work/boot_verify/unpack.log
           python3 - <<'PY'
+          import re
           from pathlib import Path
 
           lines = Path("header").read_text().splitlines()
+          unpack_output = Path("/mnt/work/boot_verify/unpack.log").read_text(errors="replace")
+          header_version_match = re.search(r"(?im)^\s*HEADER_VER\s*\[([^\]]+)\]", unpack_output)
+          header_version = header_version_match.group(1).strip() if header_version_match else None
+          if header_version != "3":
+              raise SystemExit(f"::error::Se esperaba HEADER_VER 3 en boot_hyperos_bpf.img; recibido: {header_version or 'no informado'}")
+
           cmdlines = [line.partition("=")[2] for line in lines if line.startswith("cmdline=")]
           if len(cmdlines) != 1:
               raise SystemExit(f"::error::Se esperaba un cmdline en boot_hyperos_bpf.img; encontrados: {len(cmdlines)}")
 
-          tokens = cmdlines[0].split()
-          if tokens.count("androidboot.selinux=permissive") != 1 or "androidboot.selinux=enforcing" in tokens:
+          if cmdlines[0] not in ("", "androidboot.selinux=permissive"):
               raise SystemExit(f"::error::cmdline SELinux inválido en boot_hyperos_bpf.img: {cmdlines[0]}")
 
-          print(f"cmdline verificado: {cmdlines[0]}")
+          print(f"HEADER_VER verificado: {header_version}")
+          print(f"cmdline verificado: {cmdlines[0]!r}")
           PY
           ls -lh /mnt/work/out/boot_hyperos_bpf.img
 

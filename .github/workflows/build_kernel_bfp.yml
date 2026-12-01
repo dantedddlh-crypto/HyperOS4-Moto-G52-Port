@@ -8,6 +8,11 @@ on:
         required: true
         default: "5.15.148-android13-8-g000000000000"
         type: string
+      include_permissive_cmdline:
+        description: "Incluir androidboot.selinux=permissive en el cmdline de boot"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -138,7 +143,7 @@ jobs:
             LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            Image.gz-dtb dtbs modules
+            Image Image.gz-dtb dtbs modules
 
           KERNEL_RELEASE=$(cat out/include/config/kernel.release)
           MODINFO_KO=$(find out -type f -name "*.ko" -print -quit)
@@ -158,12 +163,15 @@ jobs:
           find "$MODULES_DIR" -type f -name "*.ko" -print
           tar -czf /mnt/work/out_release/rhode-kernel-modules.tar.gz -C "$MODULES_DIR" .
 
+          ls -lh out/arch/arm64/boot/Image
           ls -lh out/arch/arm64/boot/Image.gz-dtb
 
       - name: Reempaquetar boot_hyperos_bpf.img y generar ZIP AnyKernel3
         env:
           GH_TOKEN: ${{ github.token }}
+          INCLUDE_PERMISSIVE_CMDLINE: ${{ inputs.include_permissive_cmdline }}
         run: |
+          set -euo pipefail
           mkdir -p /mnt/work/boot_repack
           cd /mnt/work/boot_repack
 
@@ -180,44 +188,78 @@ jobs:
           fi
 
           test -s boot_orig.img || { echo "::error::No se pudo descomprimir una imagen boot válida a boot_orig.img"; exit 1; }
-          /mnt/work/tools/magiskboot unpack -h boot_orig.img
+          /mnt/work/tools/magiskboot unpack -h boot_orig.img 2>&1 | tee /mnt/work/boot_repack/unpack-evox.log
           python3 - <<'PY'
+          import os
+          import re
           from pathlib import Path
 
           header = Path("header")
           lines = header.read_text().splitlines()
+          unpack_output = Path("/mnt/work/boot_repack/unpack-evox.log").read_text(errors="replace")
+          header_version_match = re.search(r"(?im)^\s*HEADER_VER\s*\[([^\]]+)\]", unpack_output)
+          header_version = header_version_match.group(1).strip() if header_version_match else None
+          if header_version != "3":
+              raise SystemExit(f"::error::Se esperaba HEADER_VER 3 en boot_evox.img; recibido: {header_version or 'no informado'}")
+
+          cmdline = "androidboot.selinux=permissive" if os.environ["INCLUDE_PERMISSIVE_CMDLINE"].lower() == "true" else ""
           for index, line in enumerate(lines):
               if line.startswith("cmdline="):
-                  tokens = line.partition("=")[2].split()
-                  tokens = [token for token in tokens if not token.startswith("androidboot.selinux=")]
-                  tokens.append("androidboot.selinux=permissive")
-                  lines[index] = "cmdline=" + " ".join(tokens)
+                  lines[index] = "cmdline=" + cmdline
                   break
           else:
-              raise SystemExit("::error::magiskboot no incluyó cmdline en el header")
+              lines.append("cmdline=" + cmdline)
 
           header.write_text("\n".join(lines) + "\n")
           PY
-          cp -f /mnt/work/kernel/out/arch/arm64/boot/Image.gz-dtb kernel
+          rm -f kernel_dtb dtb
+          cp -f /mnt/work/kernel/out/arch/arm64/boot/Image kernel
           /mnt/work/tools/magiskboot repack boot_orig.img /mnt/work/out_release/boot_hyperos_bpf.img
 
           mkdir -p /mnt/work/boot_verify
           cd /mnt/work/boot_verify
-          /mnt/work/tools/magiskboot unpack -h /mnt/work/out_release/boot_hyperos_bpf.img
+          /mnt/work/tools/magiskboot unpack -h /mnt/work/out_release/boot_hyperos_bpf.img 2>&1 | tee /mnt/work/boot_verify/unpack-final.log
           python3 - <<'PY'
+          import os
+          import re
           from pathlib import Path
 
-          lines = Path("header").read_text().splitlines()
-          cmdlines = [line.partition("=")[2] for line in lines if line.startswith("cmdline=")]
-          if len(cmdlines) != 1:
-              raise SystemExit(f"::error::Se esperaba un cmdline en el boot reempaquetado; encontrados: {len(cmdlines)}")
+          header = Path("header").read_text()
+          header_fields = dict(
+              line.partition("=")[::2]
+              for line in header.splitlines()
+              if "=" in line
+          )
+          unpack_output = Path("/mnt/work/boot_verify/unpack-final.log").read_text(errors="replace")
+          header_version_match = re.search(r"(?im)^\s*HEADER_VER\s*\[([^\]]+)\]", unpack_output)
+          header_version = header_version_match.group(1).strip() if header_version_match else None
+          if header_version != "3":
+              raise SystemExit(f"::error::El boot final no tiene HEADER_VER 3: {header_version or 'no informado'}")
 
-          tokens = cmdlines[0].split()
-          expected = "androidboot.selinux=permissive"
-          if tokens.count(expected) != 1 or "androidboot.selinux=enforcing" in tokens:
-              raise SystemExit(f"::error::cmdline SELinux inválido tras repack: {cmdlines[0]}")
+          expected_cmdline = "androidboot.selinux=permissive" if os.environ["INCLUDE_PERMISSIVE_CMDLINE"].lower() == "true" else ""
+          actual_cmdline = header_fields.get("cmdline")
+          if actual_cmdline != expected_cmdline:
+              raise SystemExit(f"::error::cmdline final inesperado: {actual_cmdline!r}; esperado: {expected_cmdline!r}")
 
-          print(f"cmdline final de boot_hyperos_bpf.img: {cmdlines[0]}")
+          if Path("kernel_dtb").exists() or Path("dtb").exists():
+              raise SystemExit("::error::El boot final contiene kernel_dtb o dtb aunque no debería.")
+
+          dtb_size_match = re.search(
+              r"(?im)^\s*KERNEL_DTB_SZ\s*(?:\[([^\]]*)\]|[:=]\s*(\S+))",
+              unpack_output,
+          )
+          if dtb_size_match:
+              dtb_size = (dtb_size_match.group(1) or dtb_size_match.group(2)).strip()
+              try:
+                  nonzero_dtb_size = int(dtb_size, 0) != 0
+              except ValueError:
+                  nonzero_dtb_size = dtb_size not in ("", "0")
+              if nonzero_dtb_size:
+                  raise SystemExit(f"::error::KERNEL_DTB_SZ no es cero: {dtb_size}")
+
+          print(f"HEADER_VER verificado: {header_version}")
+          print(f"cmdline final de boot_hyperos_bpf.img: {actual_cmdline!r}")
+          print(f"kernel_dtb/dtb ausentes; KERNEL_DTB_SZ: {dtb_size_match.group(1) or dtb_size_match.group(2) if dtb_size_match else 'no aparece'}")
           PY
 
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /mnt/work/AnyKernel3
@@ -277,3 +319,17 @@ jobs:
             /mnt/work/out_release/Image.gz-dtb
             /mnt/work/out_release/rhode-kernel-modules.tar.gz
             /mnt/work/out_release/boot_hyperos_bpf.img
+
+      - name: Actualizar boot_hyperos_bpf.img en el Release Alpha 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload hyperos4-rhode-alpha3 \
+            /mnt/work/out_release/boot_hyperos_bpf.img \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+          mkdir -p /mnt/work/final_boot_verify
+          cd /mnt/work/final_boot_verify
+          echo "=== Salida completa de magiskboot unpack boot_hyperos_bpf.img ==="
+          /mnt/work/tools/magiskboot unpack /mnt/work/out_release/boot_hyperos_bpf.img 2>&1 | tee /mnt/work/final_boot_verify/unpack.log
