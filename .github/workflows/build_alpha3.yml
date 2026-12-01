@@ -45,6 +45,7 @@ jobs:
             -DANDROID_TOOLS_USE_BUNDLED_LIBUSB=ON
           cmake --build /mnt/work/android-tools/build --target e2fsdroid --parallel "$(nproc)"
           sudo install -m 755 /mnt/work/android-tools/build/vendor/e2fsdroid /usr/local/bin/e2fsdroid
+          command -v e2fsdroid
           test -x /usr/local/bin/e2fsdroid
 
           # Compilar lpmake desde su fuente, igual que en el flujo de extracción
@@ -397,7 +398,7 @@ jobs:
                 MOUNT_POINT="/"
               fi
             fi
-            USED_KB=$(du -sk "$tree" | awk '{print $1}')
+            USED_KB=$(sudo du -sk "$tree" | awk '{print $1}')
             SIZE_KB=$((USED_KB + USED_KB / 10 + 32768))
             SIZE_B=$(( ((SIZE_KB * 1024 + 4095) / 4096) * 4096 ))
             rm -f "/mnt/work/images/${part}.img"
