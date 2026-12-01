@@ -35,7 +35,7 @@ jobs:
           sudo mkdir -p /mnt/work/{downloads,images,mounts,vendor_dir,boot_verify,out,bin}
           sudo chown -R $USER:$USER /mnt/work
           sudo apt-get update
-          sudo apt-get install -y android-sdk-libsparse-utils attr build-essential cargo clang cmake libc++-dev libc++abi-dev e2fsprogs erofs-utils f2fs-tools libbrotli-dev liblz4-dev libpcre2-dev libprotobuf-dev libzstd-dev p7zip-full pkg-config protobuf-compiler python3 rsync selinux-utils zstd unzip wget curl
+          sudo apt-get install -y android-sdk-libsparse-utils attr build-essential cargo clang cmake libc++-dev libc++abi-dev e2fsprogs erofs-utils f2fs-tools libbrotli-dev libgtest-dev liblz4-dev libpcre2-dev libprotobuf-dev libzstd-dev p7zip-full pkg-config protobuf-compiler python3 rsync selinux-utils zlib1g-dev zstd unzip wget curl
 
           # Ubuntu 22.04 does not provide e2fsdroid; build the Android host tool.
           git clone --depth=1 --branch 37.0.0p1 --recurse-submodules https://github.com/nmeum/android-tools.git /mnt/work/android-tools
