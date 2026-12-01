@@ -450,8 +450,11 @@ jobs:
           # Limpiar AVB y cifrado forzado en fstab de vendor
           for FSTAB in /mnt/work/vendor_dir/etc/fstab.*; do
             [ -f "$FSTAB" ] || continue
-            sudo sed -i 's/,avb=[^,]*//g; s/,avb//g; s/avb=[^,]*,//g' "$FSTAB"
-            sudo sed -i 's/fileencryption=[^,]*,//g; s/,fileencryption=[^,]*//g' "$FSTAB"
+            sudo sed -i \
+              -e 's/,avb[^,]*//g; s/avb[^,]*,//g' \
+              -e 's/,fileencryption=[^,]*//g; s/fileencryption=[^,]*,//g' \
+              -e 's/,metadata_encryption=[^,]*//g; s/metadata_encryption=[^,]*,//g' \
+              "$FSTAB"
           done
 
           # Reempaquetar vendor.img en EROFS nativo y conservar su política original
