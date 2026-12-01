@@ -133,12 +133,29 @@ jobs:
             tree="/mnt/work/erofs_${part}"
             rm -rf "$tree"
             mkdir -p "$tree"
-            if ! sudo fsck.erofs --extract="$tree" "/mnt/work/images/${part}.img" 2>/dev/null || [ -z "$(ls -A "$tree")" ]; then
-              echo "::error::No se pudo extraer ${part}.img como EROFS"
-              exit 1
+            if sudo fsck.erofs --extract="$tree" "/mnt/work/images/${part}.img" 2>/dev/null && [ -n "$(ls -A "$tree")" ]; then
+              echo "Partición $part extraída como EROFS en $tree"
+            else
+              mount_point="/mnt/work/mounts/${part}_ro"
+              rm -rf "$tree" "$mount_point"
+              mkdir -p "$tree" "$mount_point"
+              if ! sudo mount -o ro,loop "/mnt/work/images/${part}.img" "$mount_point"; then
+                echo "::error::No se pudo extraer ${part}.img como EROFS ni montar como ext4"
+                exit 1
+              fi
+              if ! sudo rsync -aAX "$mount_point"/ "$tree"/; then
+                sudo umount "$mount_point" || true
+                echo "::error::No se pudo copiar ${part}.img montado como ext4"
+                exit 1
+              fi
+              sudo umount "$mount_point"
+              if [ -z "$(ls -A "$tree")" ]; then
+                echo "::error::La extracción de ${part}.img quedó vacía"
+                exit 1
+              fi
+              echo "Partición $part montada como ext4 y copiada en $tree"
             fi
             sudo chown -R "$USER:$USER" "$tree"
-            echo "Partición $part extraída en $tree"
           done
 
           SYSTEM_ROOT="/mnt/work/erofs_system"
