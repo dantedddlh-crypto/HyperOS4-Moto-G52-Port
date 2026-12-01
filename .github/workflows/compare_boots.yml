@@ -1,0 +1,172 @@
+name: Compare Evolution X and HyperOS boot images
+
+on:
+  workflow_dispatch:
+    inputs:
+      boot_evox_url:
+        description: "URL directa opcional a boot_evox.img o boot_evox.img.zst; si se omite, se busca en evox-extracted"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compare-boots:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Instalar magiskboot
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip zstd
+          curl -fL "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk" -o /tmp/Magisk.apk
+          unzip -p /tmp/Magisk.apk lib/x86_64/libmagiskboot.so > /tmp/magiskboot
+          chmod +x /tmp/magiskboot
+          rm /tmp/Magisk.apk
+          test -x /tmp/magiskboot
+
+      - name: Descargar las imágenes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOT_EVOX_URL: ${{ inputs.boot_evox_url }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p /tmp/boot_images
+          gh release download hyperos4-rhode-alpha3 \
+            --repo "$GH_REPO" \
+            --pattern boot_hyperos_bpf.img \
+            --dir /tmp/boot_images
+          test -s /tmp/boot_images/boot_hyperos_bpf.img || {
+            echo "::error::No se encontró boot_hyperos_bpf.img en el release hyperos4-rhode-alpha3."
+            exit 1
+          }
+
+          if [[ -n "$BOOT_EVOX_URL" ]]; then
+            echo "Descargando boot_evox desde la URL proporcionada."
+            curl -fL "$BOOT_EVOX_URL" -o /tmp/boot_images/boot_evox_source
+            EVOX_SOURCE=/tmp/boot_images/boot_evox_source
+          else
+            echo "Buscando boot_evox.img o boot_evox.img.zst en el release evox-extracted."
+            ASSET_NAMES="$(gh release view evox-extracted --repo "$GH_REPO" --json assets --jq '.assets[].name')"
+            if grep -Fxq "boot_evox.img" <<< "$ASSET_NAMES"; then
+              gh release download evox-extracted \
+                --repo "$GH_REPO" \
+                --pattern boot_evox.img \
+                --dir /tmp/boot_images
+              EVOX_SOURCE=/tmp/boot_images/boot_evox.img
+            elif grep -Fxq "boot_evox.img.zst" <<< "$ASSET_NAMES"; then
+              gh release download evox-extracted \
+                --repo "$GH_REPO" \
+                --pattern boot_evox.img.zst \
+                --dir /tmp/boot_images
+              EVOX_SOURCE=/tmp/boot_images/boot_evox.img.zst
+            else
+              echo "::error::El release evox-extracted no contiene boot_evox.img ni boot_evox.img.zst. Proporciona la URL directa mediante el input boot_evox_url."
+              exit 1
+            fi
+          fi
+
+          test -s "$EVOX_SOURCE" || {
+            echo "::error::La descarga de boot_evox está vacía o no existe."
+            exit 1
+          }
+          if zstd -t "$EVOX_SOURCE" >/dev/null 2>&1; then
+            zstd -d -f "$EVOX_SOURCE" -o /tmp/boot_images/boot_evox.img
+          else
+            cp "$EVOX_SOURCE" /tmp/boot_images/boot_evox.img
+          fi
+          test -s /tmp/boot_images/boot_evox.img || {
+            echo "::error::No se obtuvo una imagen boot_evox.img válida."
+            exit 1
+          }
+
+      - name: Informar tamaños y hashes
+        run: |
+          echo "=== Imágenes de entrada ==="
+          ls -lh /tmp/boot_images/boot_evox.img /tmp/boot_images/boot_hyperos_bpf.img
+          sha256sum /tmp/boot_images/boot_evox.img /tmp/boot_images/boot_hyperos_bpf.img
+
+      - name: Desempaquetar y comparar
+        run: |
+          set -euo pipefail
+
+          mkdir -p /tmp/boot_evox /tmp/boot_hyperos
+          (
+            cd /tmp/boot_evox
+            echo "=== magiskboot unpack: boot_evox.img ==="
+            /tmp/magiskboot unpack /tmp/boot_images/boot_evox.img 2>&1 | tee /tmp/boot_evox/unpack.log
+            echo "=== Archivos extraídos: boot_evox ==="
+            find /tmp/boot_evox -maxdepth 1 -mindepth 1 ! -name unpack.log -printf '%f\n' | sort
+          )
+          (
+            cd /tmp/boot_hyperos
+            echo "=== magiskboot unpack: boot_hyperos_bpf.img ==="
+            /tmp/magiskboot unpack /tmp/boot_images/boot_hyperos_bpf.img 2>&1 | tee /tmp/boot_hyperos/unpack.log
+            echo "=== Archivos extraídos: boot_hyperos ==="
+            find /tmp/boot_hyperos -maxdepth 1 -mindepth 1 ! -name unpack.log -printf '%f\n' | sort
+          )
+
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def get_field(directory, name):
+              output = (directory / "unpack.log").read_text(errors="replace")
+              match = re.search(rf"(?im)^\s*{re.escape(name)}\s*[:=]\s*(.*?)\s*$", output)
+              if match:
+                  return match.group(1).strip().strip("[]")
+
+              header = directory / "header"
+              if header.is_file():
+                  match = re.search(rf"(?im)^\s*{re.escape(name.lower())}\s*=\s*(.*?)\s*$", header.read_text(errors="replace"))
+                  if match:
+                      return match.group(1).strip().strip("[]")
+              return None
+
+          evox = Path("/tmp/boot_evox")
+          hyperos = Path("/tmp/boot_hyperos")
+
+          fields = (
+              "HEADER_VER",
+              "KERNEL_SZ",
+              "RAMDISK_SZ",
+              "OS_VERSION",
+              "OS_PATCH_LEVEL",
+              "PAGESIZE",
+              "CMDLINE",
+              "KERNEL_DTB_SZ",
+              "KERNEL_FMT",
+              "RAMDISK_FMT",
+          )
+          for directory, label in ((evox, "Evolution X"), (hyperos, "HyperOS")):
+              print(f"=== Campos de cabecera: {label} ===")
+              for field in fields:
+                  print(f"{field}: {get_field(directory, field) or 'no informado'}")
+
+          evox_dtb_size = get_field(evox, "KERNEL_DTB_SZ")
+          evox_has_dtb = any(path.name == "dtb" for path in evox.iterdir())
+          try:
+              has_nonzero_dtb_size = int(evox_dtb_size, 0) != 0 if evox_dtb_size is not None else False
+          except ValueError:
+              has_nonzero_dtb_size = evox_dtb_size not in (None, "", "0")
+
+          print("=== Comprobaciones ===")
+          print(f"boot_evox tiene archivo dtb: {'sí' if evox_has_dtb else 'no'}")
+          print(f"boot_evox KERNEL_DTB_SZ: {evox_dtb_size or 'no informado'}")
+          if evox_dtb_size is None:
+              print("boot_evox tiene KERNEL_DTB_SZ distinto de cero: no se pudo determinar")
+          else:
+              print(f"boot_evox tiene KERNEL_DTB_SZ distinto de cero: {'sí' if has_nonzero_dtb_size else 'no'}")
+
+          for field, label in (("CMDLINE", "cmdline"), ("KERNEL_FMT", "formato de kernel"), ("RAMDISK_FMT", "formato de ramdisk")):
+              evox_value = get_field(evox, field)
+              hyperos_value = get_field(hyperos, field)
+              if evox_value is None or hyperos_value is None:
+                  print(f"Diferencias en {label}: no se pudo comparar (campo no informado)")
+              else:
+                  print(f"Diferencias en {label}: {'sí' if evox_value != hyperos_value else 'no'}")
+              print(f"  Evolution X: {evox_value or 'no informado'}")
+              print(f"  HyperOS:     {hyperos_value or 'no informado'}")
+          PY
