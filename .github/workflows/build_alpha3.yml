@@ -1,0 +1,523 @@
+name: "Ensamblar super_hyperos.img (Alpha 3 - lpmake 7583301632 + EROFS/VNDK30 + Módulos .ko)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      donor_tag:
+        description: "Tag del Release con las particiones del donante HyperOS 4"
+        required: true
+        default: "donor-hyperos4-spes"
+        type: string
+      evox_tag:
+        description: "Tag del Release con vendor_evox.img.zst y vendor_boot_evox.img.zst"
+        required: true
+        default: "evox-extracted"
+        type: string
+      kernel_tag:
+        description: "Tag del Release con boot_hyperos_bpf.img y rhode-kernel-modules.tar.gz"
+        required: true
+        default: "kernel-rhode-bpf-spoof"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-super:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Liberar espacio en runner e instalar herramientas Android / EROFS
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          sudo mkdir -p /mnt/work/{downloads,images,mounts,vendor_dir,boot_verify,out,bin}
+          sudo chown -R $USER:$USER /mnt/work
+          sudo apt-get update
+          sudo apt-get install -y android-sdk-libsparse-utils attr build-essential clang libc++-dev libc++abi-dev e2fsprogs erofs-utils f2fs-tools p7zip-full python3 rsync selinux-utils zstd unzip wget curl
+
+          # Compilar lpmake desde su fuente, igual que en el flujo de extracción
+          rm -rf /mnt/work/lptools_src
+          git clone --depth=1 https://github.com/LonelyFool/lpunpack_and_lpmake.git /mnt/work/lptools_src
+          find /mnt/work/lptools_src -name "*.cpp" -exec sed -i '1i #include <algorithm>' {} +
+          cd /mnt/work/lptools_src
+          ./make.sh
+          sudo install -m 755 bin/lpmake /usr/local/bin/lpmake
+          cd $GITHUB_WORKSPACE
+          test -x /usr/local/bin/lpmake
+          /usr/local/bin/lpmake --help | head -n 3
+
+          curl -fL "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk" -o /mnt/work/magisk.apk
+          unzip -p /mnt/work/magisk.apk lib/x86_64/libmagiskboot.so > /mnt/work/magiskboot
+          chmod +x /mnt/work/magiskboot
+          rm -f /mnt/work/magisk.apk
+
+      - name: Descargar assets y conservar boot_hyperos_bpf.img
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ github.event.inputs.donor_tag }}" --repo "${{ github.repository }}" --dir /mnt/work/downloads/donor
+          gh release download "${{ github.event.inputs.evox_tag }}" --repo "${{ github.repository }}" --pattern "vendor_evox.img.zst" --pattern "vendor_boot_evox.img.zst" --dir /mnt/work/downloads/evox
+          gh release download "${{ github.event.inputs.kernel_tag }}" --repo "${{ github.repository }}" --dir /mnt/work/downloads/kernel
+
+          BOOT_IMAGE="/mnt/work/downloads/kernel/boot_hyperos_bpf.img"
+          test -s "$BOOT_IMAGE" || { echo "::error::Falta el asset boot_hyperos_bpf.img en el Release del kernel"; exit 1; }
+          cp -f "$BOOT_IMAGE" /mnt/work/out/boot_hyperos_bpf.img
+          mkdir -p /mnt/work/boot_verify
+          cd /mnt/work/boot_verify
+          /mnt/work/magiskboot unpack -h /mnt/work/out/boot_hyperos_bpf.img
+          python3 - <<'PY'
+          from pathlib import Path
+
+          lines = Path("header").read_text().splitlines()
+          cmdlines = [line.partition("=")[2] for line in lines if line.startswith("cmdline=")]
+          if len(cmdlines) != 1:
+              raise SystemExit(f"::error::Se esperaba un cmdline en boot_hyperos_bpf.img; encontrados: {len(cmdlines)}")
+
+          tokens = cmdlines[0].split()
+          if tokens.count("androidboot.selinux=permissive") != 1 or "androidboot.selinux=enforcing" in tokens:
+              raise SystemExit(f"::error::cmdline SELinux inválido en boot_hyperos_bpf.img: {cmdlines[0]}")
+
+          print(f"cmdline verificado: {cmdlines[0]}")
+          PY
+          ls -lh /mnt/work/out/boot_hyperos_bpf.img
+
+      - name: Descomprimir y reconstruir particiones base
+        run: |
+          cd /mnt/work/images
+
+          if ls /mnt/work/downloads/donor/product.img.zst.part_* >/dev/null 2>&1; then
+            cat /mnt/work/downloads/donor/product.img.zst.part_* > product.img.zst
+            zstd -d product.img.zst -o product.img
+            rm -f product.img.zst
+          elif [ -f /mnt/work/downloads/donor/product.img.zst ]; then
+            zstd -d /mnt/work/downloads/donor/product.img.zst -o product.img
+          fi
+
+          zstd -d /mnt/work/downloads/donor/system.img.zst -o system.img
+          zstd -d /mnt/work/downloads/donor/system_ext.img.zst -o system_ext.img
+
+          if [ -f /mnt/work/downloads/donor/mi_ext.img.zst ]; then
+            zstd -d /mnt/work/downloads/donor/mi_ext.img.zst -o mi_ext.img
+          fi
+
+          VENDOR_ZST="/mnt/work/downloads/evox/vendor_evox.img.zst"
+          test -f "$VENDOR_ZST" || { echo "ERROR: falta el asset exacto vendor_evox.img.zst"; exit 1; }
+          zstd -d "$VENDOR_ZST" -o vendor_orig.img
+
+          VENDOR_BOOT_ZST="/mnt/work/downloads/evox/vendor_boot_evox.img.zst"
+          test -f "$VENDOR_BOOT_ZST" || { echo "ERROR: falta el asset exacto vendor_boot_evox.img.zst"; exit 1; }
+          zstd -d "$VENDOR_BOOT_ZST" -o vendor_boot.img
+
+          for img in system system_ext product vendor_orig mi_ext; do
+            [ -f "${img}.img" ] || continue
+            if file "${img}.img" | grep -q "Android sparse image"; then
+              simg2img "${img}.img" "${img}_raw.img"
+              mv "${img}_raw.img" "${img}.img"
+            fi
+          done
+
+          ls -lh /mnt/work/images/
+
+      - name: Extraer, modificar y convertir particiones EROFS a EXT4
+        run: |
+          PARTS=(system system_ext product)
+          if [ -f /mnt/work/images/mi_ext.img ]; then
+            PARTS+=(mi_ext)
+          else
+            rm -rf /mnt/work/erofs_mi_ext
+          fi
+
+          for part in "${PARTS[@]}"; do
+            tree="/mnt/work/erofs_${part}"
+            rm -rf "$tree"
+            mkdir -p "$tree"
+            if ! fsck.erofs --extract="$tree" "/mnt/work/images/${part}.img" 2>/dev/null || [ -z "$(ls -A "$tree")" ]; then
+              echo "::error::No se pudo extraer ${part}.img como EROFS"
+              exit 1
+            fi
+            echo "Partición $part extraída en $tree"
+          done
+
+          SYSTEM_ROOT="/mnt/work/erofs_system"
+          MOUNT_POINT="/system"
+          if [ -f /mnt/work/erofs_system/system/bin/init ]; then
+            SYSTEM_ROOT="/mnt/work/erofs_system/system"
+            MOUNT_POINT="/"
+          fi
+
+          rm -rf \
+            /mnt/work/erofs_product/app/MiBrowser* \
+            /mnt/work/erofs_product/app/MiVideo* \
+            /mnt/work/erofs_product/app/Music* \
+            /mnt/work/erofs_product/app/GameCenter* \
+            /mnt/work/erofs_product/app/YouTube* \
+            /mnt/work/erofs_product/app/Maps* \
+            /mnt/work/erofs_product/app/Gmail2* \
+            /mnt/work/erofs_product/app/Photos* \
+            /mnt/work/erofs_product/app/Drive* \
+            /mnt/work/erofs_product/app/Videos* \
+            /mnt/work/erofs_product/app/Velvet* \
+            /mnt/work/erofs_product/priv-app/MiBrowser* \
+            /mnt/work/erofs_product/priv-app/GameCenter* \
+            /mnt/work/erofs_product/priv-app/Velvet* \
+            /mnt/work/erofs_product/data-app/*
+
+          rm -rf \
+            "$SYSTEM_ROOT/app/MSA"* \
+            "$SYSTEM_ROOT/app/AnalyticsCore"* \
+            "$SYSTEM_ROOT/priv-app/MSA"* \
+            "$SYSTEM_ROOT/data-app/"*
+
+          if [ -d /mnt/work/erofs_mi_ext ]; then
+            MI_EXT_BUILD_PROP="/mnt/work/erofs_mi_ext/etc/build.prop"
+            PROD_BUILD_PROP="/mnt/work/erofs_product/etc/build.prop"
+            PROD_BUILD_PROP_BASE="/mnt/work/mi_ext_product_build.prop"
+            if [ -f "$MI_EXT_BUILD_PROP" ] && [ -f "$PROD_BUILD_PROP" ]; then
+              cp -f "$PROD_BUILD_PROP" "$PROD_BUILD_PROP_BASE"
+            fi
+            cp -rf /mnt/work/erofs_mi_ext/. /mnt/work/erofs_product/
+            if [ -f "$MI_EXT_BUILD_PROP" ]; then
+              if [ -f "$PROD_BUILD_PROP_BASE" ]; then
+                cp -f "$PROD_BUILD_PROP_BASE" "$PROD_BUILD_PROP"
+                rm -f "$PROD_BUILD_PROP_BASE"
+                printf '\n' >> "$PROD_BUILD_PROP"
+                cat "$MI_EXT_BUILD_PROP" >> "$PROD_BUILD_PROP"
+              else
+                cp -f "$MI_EXT_BUILD_PROP" "$PROD_BUILD_PROP"
+              fi
+            fi
+            python3 - <<'PY'
+          import os
+          import posixpath
+          from pathlib import Path
+
+          product_root = Path("/mnt/work/erofs_product")
+          for link in product_root.rglob("*"):
+              if not link.is_symlink():
+                  continue
+              target = os.readlink(link)
+              virtual_link = posixpath.join("/product", link.relative_to(product_root).as_posix())
+              if target == "/mi_ext" or target.startswith("/mi_ext/"):
+                  resolved = "/product" + target[len("/mi_ext"):]
+              elif not target.startswith("/"):
+                  resolved = posixpath.normpath(posixpath.join(posixpath.dirname(virtual_link), target))
+                  if resolved != "/mi_ext" and not resolved.startswith("/mi_ext/"):
+                      continue
+                  resolved = "/product" + resolved[len("/mi_ext"):]
+                  target = posixpath.relpath(resolved, posixpath.dirname(virtual_link))
+                  link.unlink()
+                  link.symlink_to(target)
+                  continue
+              else:
+                  continue
+              link.unlink()
+              link.symlink_to(resolved)
+          PY
+            broken_link=$(find /mnt/work/erofs_product -xtype l -print -quit)
+            if [ -n "$broken_link" ]; then
+              echo "::error::Enlace simbólico roto tras fusionar mi_ext: $broken_link"
+              exit 1
+            fi
+          fi
+
+          PROD_PROP="/mnt/work/erofs_product/etc/build.prop"
+          if [ -f "$PROD_PROP" ]; then
+            sed -i '/ro.sf.lcd_density=/d' "$PROD_PROP"
+            printf '%s\n' \
+              "ro.sf.lcd_density=400" \
+              "ro.surface_flinger.use_smart_90_for_video=true" >> "$PROD_PROP"
+          fi
+
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          block_re = re.compile(rb"<hal\b[^>]*>.*?</hal\s*>", re.DOTALL)
+          opening_re = re.compile(rb"<hal\b[^>]*>")
+          aidl_re = re.compile(rb"\bformat\s*=\s*(['\"])aidl\1")
+          optional_re = re.compile(rb"(\boptional\s*=\s*)(['\"])false\2")
+
+          for vintf_dir in (
+              Path("/mnt/work/erofs_system_ext/etc/vintf"),
+              Path("/mnt/work/erofs_product/etc/vintf"),
+          ):
+              if not vintf_dir.is_dir():
+                  continue
+              for xml_path in vintf_dir.rglob("*.xml"):
+                  content = xml_path.read_bytes()
+                  content = block_re.sub(
+                      lambda match: b"" if b"vendor.xiaomi.hardware.irda" in match.group(0) else match.group(0),
+                      content,
+                  )
+
+                  def update_hal(match):
+                      opening = match.group(0)
+                      if not aidl_re.search(opening):
+                          return opening
+                      return optional_re.sub(
+                          lambda attribute: attribute.group(1) + attribute.group(2) + b"true" + attribute.group(2),
+                          opening,
+                      )
+
+                  xml_path.write_bytes(opening_re.sub(update_hal, content))
+
+          product_prop = Path("/mnt/work/erofs_product/etc/build.prop")
+          if not product_prop.is_file():
+              raise SystemExit(f"::error::No existe {product_prop}")
+          properties = {
+              "ro.vndk.version": "30",
+              "ro.product.vendor.device": "rhode",
+              "ro.telephony.default_network": "9",
+              "ro.miui.ui.version.name": "V816",
+              "ro.miui.ui.version.code": "15",
+          }
+          lines = product_prop.read_text().splitlines()
+          lines = [line for line in lines if line.partition("=")[0] not in properties]
+          lines.extend(f"{key}={value}" for key, value in properties.items())
+          product_prop.write_text("\n".join(lines) + "\n")
+          PY
+
+          CONTEXT_ROOTS=(/mnt/work/erofs_system /mnt/work/erofs_system_ext /mnt/work/erofs_product)
+          if [ -d /mnt/work/erofs_mi_ext ]; then
+            CONTEXT_ROOTS+=(/mnt/work/erofs_mi_ext)
+          fi
+          : > /mnt/work/merged_file_contexts
+          for context_name in plat_file_contexts system_ext_file_contexts product_file_contexts; do
+            mapfile -d '' context_files < <(find "${CONTEXT_ROOTS[@]}" -type f -name "$context_name" -print0 | sort -z)
+            if [ "${#context_files[@]}" -eq 0 ]; then
+              echo "::error::No se encontró $context_name en los árboles extraídos"
+              exit 1
+            fi
+            for context_file in "${context_files[@]}"; do
+              cat "$context_file" >> /mnt/work/merged_file_contexts
+              printf '\n' >> /mnt/work/merged_file_contexts
+            done
+          done
+          test -s /mnt/work/merged_file_contexts || {
+            echo "::error::El archivo merged_file_contexts quedó vacío"
+            exit 1
+          }
+
+          for part in system system_ext product; do
+            tree="/mnt/work/erofs_${part}"
+            MOUNT_POINT="/$part"
+            if [ "$part" = "system" ]; then
+              MOUNT_POINT="/system"
+              if [ -f /mnt/work/erofs_system/system/bin/init ]; then
+                MOUNT_POINT="/"
+              fi
+            fi
+            USED_KB=$(du -sk "$tree" | awk '{print $1}')
+            SIZE_KB=$((USED_KB + USED_KB / 10 + 32768))
+            SIZE_B=$(( ((SIZE_KB * 1024 + 4095) / 4096) * 4096 ))
+            rm -f "/mnt/work/images/${part}.img"
+            fallocate -l "$SIZE_B" "/mnt/work/images/${part}.img"
+            mke2fs -t ext4 -b 4096 -L "$part" -O ^has_journal "/mnt/work/images/${part}.img"
+            sudo e2fsdroid -e -a "$MOUNT_POINT" -S /mnt/work/merged_file_contexts -f "$tree" "/mnt/work/images/${part}.img"
+          done
+
+      - name: Extraer vendor_evox, inyectar módulos .ko y reempaquetar vendor
+        run: |
+          rm -rf /mnt/work/vendor_dir && mkdir -p /mnt/work/vendor_dir
+          if fsck.erofs --extract=/mnt/work/vendor_dir /mnt/work/images/vendor_orig.img 2>/dev/null && [ -d /mnt/work/vendor_dir/etc ]; then
+            echo "vendor_orig.img extraído correctamente como EROFS"
+          else
+            rm -rf /mnt/work/vendor_dir && mkdir -p /mnt/work/vendor_dir /mnt/work/mounts/vendor_ro
+            sudo mount -o ro,loop /mnt/work/images/vendor_orig.img /mnt/work/mounts/vendor_ro
+            sudo rsync -aAX /mnt/work/mounts/vendor_ro/ /mnt/work/vendor_dir/
+            sudo umount /mnt/work/mounts/vendor_ro
+            echo "vendor_orig.img extraído correctamente como ext4"
+          fi
+
+          mkdir -p /mnt/work/ko_new
+          tar -xzf /mnt/work/downloads/kernel/rhode-kernel-modules.tar.gz -C /mnt/work/ko_new
+          REPLACED=0
+          while IFS= read -r -d '' existing_ko; do
+            ko_name=$(basename "$existing_ko")
+            new_ko=$(find /mnt/work/ko_new -type f -name "$ko_name" -print -quit)
+            if [ -n "$new_ko" ]; then
+              sudo cp -f "$new_ko" "$existing_ko"
+              sudo chmod 0644 "$existing_ko"
+              REPLACED=$((REPLACED + 1))
+            fi
+          done < <(find /mnt/work/vendor_dir/lib/modules -type f -name "*.ko" -print0 2>/dev/null)
+          echo "Módulos .ko reemplazados en vendor: $REPLACED"
+
+          HALS_ZIP=/mnt/work/vendor-zip-witch-hals.zip
+          curl -fL "https://github.com/EzerXDA/hyperos_legacy_port-moto-devices/releases/download/1.0/vendor-zip-witch-hals.zip" -o "$HALS_ZIP"
+          unzip -tq "$HALS_ZIP"
+          rm -rf /mnt/work/ezer_hals
+          mkdir -p /mnt/work/ezer_hals
+          unzip -q "$HALS_ZIP" -d /mnt/work/ezer_hals
+
+          HALS_FOUND=0
+          while IFS= read -r -d '' artifact; do
+            artifact_name=${artifact##*/}
+            case "$artifact_name" in
+              libqti*|libmmcamera*|libadreno*|libdiag*)
+                continue
+                ;;
+              libmiui*.so|libxiaomi*.so|libmivideo*.so|*fingerprintextension*)
+                ;;
+              *)
+                continue
+                ;;
+            esac
+
+            relative_path=${artifact#/mnt/work/ezer_hals/}
+            destination="/mnt/work/vendor_dir/$relative_path"
+            mkdir -p "$(dirname "$destination")"
+            cp -rn -- "$artifact" "$destination"
+            HALS_FOUND=$((HALS_FOUND + 1))
+          done < <(find /mnt/work/ezer_hals -type f \( \
+            -name 'libmiui*.so' -o \
+            -name 'libxiaomi*.so' -o \
+            -name 'libmivideo*.so' -o \
+            -name '*fingerprintextension*' \
+          \) -print0)
+          if [ "$HALS_FOUND" -eq 0 ]; then
+            echo "::warning::El ZIP vendor-zip-witch-hals.zip no contiene archivos que coincidan con la lista blanca"
+          fi
+          echo "Archivos HAL de lista blanca encontrados: $HALS_FOUND"
+
+          # Limpiar AVB y cifrado forzado en fstab de vendor
+          for FSTAB in /mnt/work/vendor_dir/etc/fstab.*; do
+            [ -f "$FSTAB" ] || continue
+            sudo sed -i 's/,avb=[^,]*//g; s/,avb//g; s/avb=[^,]*,//g' "$FSTAB"
+            sudo sed -i 's/fileencryption=[^,]*,//g; s/,fileencryption=[^,]*//g' "$FSTAB"
+          done
+
+          # Reempaquetar vendor.img en EROFS nativo y conservar su política original
+          sudo mkfs.erofs -zlz4hc,9 \
+            --file-contexts=/mnt/work/vendor_dir/etc/selinux/vendor_file_contexts \
+            /mnt/work/images/vendor.img \
+            /mnt/work/vendor_dir
+
+      - name: Inyectar módulos en vendor_boot y reempaquetar
+        run: |
+          set -euo pipefail
+          WORK_DIR=/mnt/work/vendor_boot_repack
+          RAMDISK_ROOT="$WORK_DIR/ramdisk_root"
+          VERIFY_DIR="$WORK_DIR/verify"
+          mkdir -p "$RAMDISK_ROOT" "$VERIFY_DIR" /mnt/work/out
+          cp -f /mnt/work/images/vendor_boot.img "$WORK_DIR/vendor_boot.img"
+          cd "$WORK_DIR"
+
+          set +e
+          /mnt/work/magiskboot unpack vendor_boot.img
+          unpack_status=$?
+          set -e
+          if [ "$unpack_status" -ne 0 ] && [ "$unpack_status" -ne 3 ]; then
+            echo "::error::magiskboot no pudo desempacar vendor_boot.img (código $unpack_status)"
+            exit 1
+          fi
+          test -f ramdisk.cpio || { echo "::error::magiskboot no generó ramdisk.cpio"; exit 1; }
+          echo "magiskboot descomprime el ramdisk al desempacar y conserva su formato al reempaquetarlo."
+
+          (cd "$RAMDISK_ROOT" && /mnt/work/magiskboot cpio "$WORK_DIR/ramdisk.cpio" extract)
+          MODULES_ROOT="$RAMDISK_ROOT/lib/modules"
+          test -d "$MODULES_ROOT" || { echo "::error::vendor_boot no contiene /lib/modules en el ramdisk"; exit 1; }
+          mapfile -d '' RAMDISK_KOS < <(find "$MODULES_ROOT" -type f -name "*.ko" -print0)
+          [ "${#RAMDISK_KOS[@]}" -gt 0 ] || { echo "::error::No hay módulos .ko en /lib/modules del ramdisk"; exit 1; }
+
+          REPLACED=0
+          for ramdisk_ko in "${RAMDISK_KOS[@]}"; do
+            ko_name=$(basename "$ramdisk_ko")
+            new_ko=$(find /mnt/work/ko_new -type f -name "$ko_name" -print -quit)
+            if [ -z "$new_ko" ]; then
+              echo "::warning::No hay versión compilada de $ko_name; se conserva el módulo del vendor_boot"
+              continue
+            fi
+            ramdisk_entry=${ramdisk_ko#"$RAMDISK_ROOT"/}
+            /mnt/work/magiskboot cpio "$WORK_DIR/ramdisk.cpio" "add 0644 $ramdisk_entry $new_ko"
+            REPLACED=$((REPLACED + 1))
+            echo "Módulo actualizado en vendor_boot: $ramdisk_entry"
+          done
+          [ "$REPLACED" -gt 0 ] || { echo "::error::Ningún módulo de vendor_boot coincidió con /mnt/work/ko_new"; exit 1; }
+
+          /mnt/work/magiskboot repack vendor_boot.img /mnt/work/out/vendor_boot_hyperos.img
+          test -s /mnt/work/out/vendor_boot_hyperos.img || { echo "::error::No se generó vendor_boot_hyperos.img"; exit 1; }
+
+          mkdir -p "$VERIFY_DIR/ramdisk_root"
+          cd "$VERIFY_DIR"
+          set +e
+          /mnt/work/magiskboot unpack /mnt/work/out/vendor_boot_hyperos.img
+          verify_status=$?
+          set -e
+          if [ "$verify_status" -ne 0 ] && [ "$verify_status" -ne 3 ]; then
+            echo "::error::No se pudo verificar vendor_boot_hyperos.img (código $verify_status)"
+            exit 1
+          fi
+          test -f ramdisk.cpio || { echo "::error::El vendor_boot reempaquetado no contiene ramdisk.cpio"; exit 1; }
+          (cd ramdisk_root && /mnt/work/magiskboot cpio ../ramdisk.cpio extract)
+          for ramdisk_ko in "${RAMDISK_KOS[@]}"; do
+            ko_name=$(basename "$ramdisk_ko")
+            new_ko=$(find /mnt/work/ko_new -type f -name "$ko_name" -print -quit)
+            [ -n "$new_ko" ] || continue
+            ramdisk_entry=${ramdisk_ko#"$RAMDISK_ROOT"/}
+            cmp -s "$new_ko" "$VERIFY_DIR/ramdisk_root/$ramdisk_entry" || {
+              echo "::error::El módulo no quedó actualizado en el vendor_boot final: $ramdisk_entry"
+              exit 1
+            }
+          done
+          ls -lh /mnt/work/out/vendor_boot_hyperos.img
+
+      - name: Empaquetar super_hyperos.img con lpmake (7583301632 bytes exactos de rhode)
+        run: |
+          cd /mnt/work/images
+
+          SIZE_SYS=$(stat -c%s system.img)
+          SIZE_SYSEXT=$(stat -c%s system_ext.img)
+          SIZE_PROD=$(stat -c%s product.img)
+          SIZE_VEND=$(stat -c%s vendor.img)
+
+          TOTAL_PARTS=$((SIZE_SYS + SIZE_SYSEXT + SIZE_PROD + SIZE_VEND))
+          SUPER_DEVICE_SIZE=7583301632
+          SUPER_GROUP_SIZE=7579107328
+
+          echo "=== Desglose final de particiones ==="
+          echo "system:     $SIZE_SYS bytes ($((SIZE_SYS / 1024 / 1024)) MB)"
+          echo "system_ext: $SIZE_SYSEXT bytes ($((SIZE_SYSEXT / 1024 / 1024)) MB)"
+          echo "product:    $SIZE_PROD bytes ($((SIZE_PROD / 1024 / 1024)) MB)"
+          echo "vendor:     $SIZE_VEND bytes ($((SIZE_VEND / 1024 / 1024)) MB)"
+          echo "TOTAL:      $TOTAL_PARTS bytes / $SUPER_GROUP_SIZE bytes máximos"
+
+          if [ "$TOTAL_PARTS" -gt "$SUPER_GROUP_SIZE" ]; then
+            echo "ERROR: La suma ($TOTAL_PARTS) excede el límite físico de super en rhode ($SUPER_GROUP_SIZE)."
+            exit 1
+          fi
+
+          lpmake \
+            --metadata-size 65536 \
+            --super-name super \
+            --metadata-slots 3 \
+            --device super:${SUPER_DEVICE_SIZE} \
+            --group qti_dynamic_partitions_a:${SUPER_GROUP_SIZE} \
+            --group qti_dynamic_partitions_b:${SUPER_GROUP_SIZE} \
+            --partition system_a:readonly:${SIZE_SYS}:qti_dynamic_partitions_a --image system_a=system.img \
+            --partition system_ext_a:readonly:${SIZE_SYSEXT}:qti_dynamic_partitions_a --image system_ext_a=system_ext.img \
+            --partition product_a:readonly:${SIZE_PROD}:qti_dynamic_partitions_a --image product_a=product.img \
+            --partition vendor_a:readonly:${SIZE_VEND}:qti_dynamic_partitions_a --image vendor_a=vendor.img \
+            --partition system_b:readonly:0:qti_dynamic_partitions_b \
+            --partition system_ext_b:readonly:0:qti_dynamic_partitions_b \
+            --partition product_b:readonly:0:qti_dynamic_partitions_b \
+            --partition vendor_b:readonly:0:qti_dynamic_partitions_b \
+            --sparse \
+            --output /mnt/work/out/super_hyperos.img
+
+          ls -lh /mnt/work/out/super_hyperos.img
+          zstd -T0 -10 /mnt/work/out/super_hyperos.img -o /mnt/work/out/super_hyperos.img.zst
+          rm -f /mnt/work/out/super_hyperos.img
+          split -b 1900M -d /mnt/work/out/super_hyperos.img.zst /mnt/work/out/super_hyperos.img.zst.part_
+          rm -f /mnt/work/out/super_hyperos.img.zst
+          ls -lh /mnt/work/out/
+
+      - name: Publicar super_hyperos.img.zst y boot_hyperos_bpf.img en GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hyperos4-rhode-alpha3
+          name: "HyperOS 4 Port (rhode) - Alpha 3 (super 7583301632 + boot BPF + módulos .ko)"
+          files: |
+            /mnt/work/out/*
