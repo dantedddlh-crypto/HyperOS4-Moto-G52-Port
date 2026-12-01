@@ -39,6 +39,8 @@ jobs:
 
           # Ubuntu 22.04 does not provide e2fsdroid; build the Android host tool.
           git clone --depth=1 --branch 37.0.0p1 --recurse-submodules https://github.com/nmeum/android-tools.git /mnt/work/android-tools
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           cmake -S /mnt/work/android-tools -B /mnt/work/android-tools/build \
             -DANDROID_TOOLS_USE_BUNDLED_CORROSION=ON \
             -DANDROID_TOOLS_USE_BUNDLED_FMT=ON \
