@@ -1,0 +1,123 @@
+name: Build patched Evolution X vendor image
+
+on:
+  workflow_dispatch:
+    inputs:
+      vendor_url:
+        description: "URL directa opcional a vendor.img o vendor.img.zst; si se omite, se descarga desde evox-extracted"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar herramientas
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils android-sdk-libsparse-utils dos2unix file zstd
+
+      - name: Descargar vendor.img
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VENDOR_URL: ${{ inputs.vendor_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/vendor_input
+
+          if [[ -n "$VENDOR_URL" ]]; then
+            echo "Descargando vendor.img desde la URL proporcionada."
+            curl -fL --retry 5 "$VENDOR_URL" -o /tmp/vendor_input/vendor_source
+          else
+            echo "Descargando vendor_evox.img.zst desde el release evox-extracted."
+            gh release download evox-extracted \
+              --repo "$GH_REPO" \
+              --pattern vendor_evox.img.zst \
+              --dir /tmp/vendor_input
+            mv /tmp/vendor_input/vendor_evox.img.zst /tmp/vendor_input/vendor_source
+          fi
+
+          test -s /tmp/vendor_input/vendor_source || {
+            echo "::error::No se descargó una imagen vendor válida."
+            exit 1
+          }
+
+          if zstd -t /tmp/vendor_input/vendor_source >/dev/null 2>&1; then
+            zstd -d -f /tmp/vendor_input/vendor_source -o vendor.img
+          else
+            cp /tmp/vendor_input/vendor_source vendor.img
+          fi
+          test -s vendor.img || {
+            echo "::error::vendor.img está vacío o no se pudo descomprimir."
+            exit 1
+          }
+
+          if file vendor.img | grep -q "Android sparse image"; then
+            simg2img vendor.img vendor_raw.img
+            mv vendor_raw.img vendor.img
+          fi
+          ls -lh vendor.img
+
+      - name: Extraer vendor.img
+        run: |
+          set -euo pipefail
+          mkdir -p vendor_raw
+
+          if sudo fsck.erofs --extract=vendor_raw vendor.img \
+              && [ -n "$(sudo ls -A vendor_raw)" ]; then
+            echo "vendor.img extraído como EROFS."
+          else
+            echo "No se pudo extraer como EROFS; se intentará montar en solo lectura."
+            sudo rm -rf vendor_raw
+            mkdir -p vendor_raw /tmp/vendor_mount
+            sudo mount -o loop,ro vendor.img /tmp/vendor_mount
+            sudo cp -a /tmp/vendor_mount/. vendor_raw/
+            sudo umount /tmp/vendor_mount
+          fi
+
+          if [ -z "$(sudo ls -A vendor_raw)" ]; then
+            echo "::error::La extracción de vendor.img quedó vacía."
+            exit 1
+          fi
+
+      - name: Aplicar fstab y reempaquetar vendor
+        run: |
+          set -euo pipefail
+          test -s patches/fstab.qcom || {
+            echo "::error::Falta patches/fstab.qcom en el repositorio."
+            exit 1
+          }
+          test -d vendor_raw/etc || {
+            echo "::error::vendor_raw/etc no existe tras extraer vendor.img."
+            exit 1
+          }
+          test -s vendor_raw/etc/selinux/vendor_file_contexts || {
+            echo "::error::No se encontró vendor_raw/etc/selinux/vendor_file_contexts."
+            exit 1
+          }
+
+          dos2unix patches/fstab.qcom
+          sudo cp patches/fstab.qcom vendor_raw/etc/fstab.qcom
+          sudo chown root:root vendor_raw/etc/fstab.qcom
+          sudo chmod 0644 vendor_raw/etc/fstab.qcom
+
+          sudo mkfs.erofs -zlz4hc,9 -T 1230768000 \
+            --mount-point=/vendor \
+            --file-contexts=vendor_raw/etc/selinux/vendor_file_contexts \
+            vendor_patched.img vendor_raw
+          test -s vendor_patched.img
+
+      - name: Subir vendor_patched.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendor-patched
+          path: vendor_patched.img
+          if-no-files-found: error
