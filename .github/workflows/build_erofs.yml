@@ -1,0 +1,82 @@
+name: Build Patched HyperOS 4 EROFS
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag del Release con los archivos divididos'
+        required: true
+        default: 'system_images_hos4_gsi'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-erofs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Preparar directorio con mayor espacio libre
+        run: |
+          df -h
+          if [ -d /mnt ] && [ "$(df -Pk /mnt | awk 'NR==2 {print $4}')" -gt "$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')" ]; then
+            WORK_DIR="/mnt/erofs_work"
+          else
+            WORK_DIR="$GITHUB_WORKSPACE/erofs_work"
+          fi
+          sudo mkdir -p "$WORK_DIR"
+          sudo chown -R "$USER:$USER" "$WORK_DIR"
+          echo "WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
+          echo "Usando directorio de trabajo: $WORK_DIR"
+
+      - name: Instalar herramientas EROFS y 7-Zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils p7zip-full
+
+      - name: Descargar, unir y limpiar archivos comprimidos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$WORK_DIR"
+          gh release download "${{ inputs.release_tag }}" --repo "${{ github.repository }}" -p "system_ext4.7z.*"
+          7z x system_ext4.7z.001 -y
+          rm -f system_ext4.7z.*
+          ls -lh system.img
+          df -h "$WORK_DIR"
+
+      - name: Parchear SELinux, compilar EROFS y liberar system.img
+        run: |
+          cd "$WORK_DIR"
+          mkdir -p mnt
+          sudo mount -o loop,rw system.img mnt
+
+          # Comentar la declaración duplicada en la línea 85966
+          sudo sed -i '85966s/^(typeattribute system_and_vendor_property_type)/;typeattribute system_and_vendor_property_type)/' mnt/system/etc/selinux/plat_sepolicy.cil
+          grep -n 'typeattribute system_and_vendor_property_type' mnt/system/etc/selinux/plat_sepolicy.cil
+
+          # Verificar que solo quede 1 declaración activa antes de compilar
+          ACTIVE_COUNT=$(grep -c '^(typeattribute system_and_vendor_property_type)' mnt/system/etc/selinux/plat_sepolicy.cil)
+          if [ "$ACTIVE_COUNT" -ne 1 ]; then
+            echo "Error: se esperaban 1 declaración activa y se encontraron $ACTIVE_COUNT"
+            sudo umount mnt
+            exit 1
+          fi
+
+          sudo mkfs.erofs -zlz4hc system_erofs_patched.img mnt
+          sudo umount mnt
+          sudo chown "$USER:$USER" system_erofs_patched.img
+
+          # Borrar system.img (6.8 GB) para liberar espacio antes de subir el artifact
+          rm -rf mnt system.img
+          fsck.erofs system_erofs_patched.img
+          stat -c '%s bytes' system_erofs_patched.img
+          df -h "$WORK_DIR"
+
+      - name: Subir system_erofs_patched.img como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: system_erofs_patched
+          path: ${{ env.WORK_DIR }}/system_erofs_patched.img
+          compression-level: 0
+          retention-days: 3
